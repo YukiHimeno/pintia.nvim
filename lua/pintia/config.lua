@@ -1,19 +1,20 @@
 local M = {}
+local storage = require('pintia.storage')
 
 M.defaults = {
   -- Where pulled problems, their statements and samples live.
   workdir = vim.fn.stdpath('data') .. '/pintia/workspace',
   -- JSON file holding the PTASession cookie, like the web login.
   session_file = vim.fn.stdpath('data') .. '/pintia/session.json',
-  -- "Language (compiler)" label used when the extension gives no hint.
+  -- Preferred language/compiler variant, and fallback when the extension is unknown.
   default_language = 'C++ (g++)',
   -- Poll interval (ms) while waiting for a verdict.
   poll_interval = 2000,
   -- Give up waiting for a verdict after this many seconds.
   judge_timeout = 180,
   -- List UI: 'auto' uses snacks/telescope/fzf-lua via vim.ui.select when one is
-  -- loaded, 'builtin' always uses the bundled floating picker, 'ui' always
-  -- defers to vim.ui.select (whatever provides it).
+  -- loaded, 'builtin' always uses the bundled floating picker, 'ui' uses
+  -- vim.ui.select for simple lists; paged/action lists use the bundled picker.
   picker = 'auto',
   -- Command prefix: ':Pintia*', ':PTA*' are registered (case-sensitive command
   -- names; Neovim requires the first letter to be uppercase).
@@ -60,6 +61,7 @@ end
 --- Set one option and persist it. A nil (or default) value removes the key.
 function M.set_saved(key, value)
   local saved = M.saved()
+  local previous = saved[key]
   if value == nil or value == M.defaults[key] then
     saved[key] = nil
   else
@@ -67,14 +69,12 @@ function M.set_saved(key, value)
   end
 
   local path = M.config_path()
-  vim.fn.mkdir(vim.fn.fnamemodify(path, ':h'), 'p')
-  local fd = io.open(path, 'w')
-  if not fd then
-    return false, '无法写入 ' .. path
+  local payload = next(saved) == nil and vim.empty_dict() or saved
+  local ok, err = storage.write_private_json(path, payload)
+  if not ok then
+    saved[key] = previous
+    return false, '无法写入 ' .. path .. ': ' .. tostring(err)
   end
-  local payload = next(saved) == nil and '{}' or vim.json.encode(saved)
-  fd:write(payload)
-  fd:close()
 
   M.rebuild()
   return true

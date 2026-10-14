@@ -4,14 +4,14 @@ local M = {}
 local function centered_config(width, height)
   local total_w = vim.o.columns
   local total_h = vim.o.lines - vim.o.cmdheight
-  width = math.min(width, total_w - 4)
-  height = math.min(height, total_h - 4)
+  width = math.max(1, math.min(width, total_w - 4))
+  height = math.max(1, math.min(height, total_h - 4))
   return {
     relative = 'editor',
     width = width,
     height = height,
     row = math.max(math.floor((total_h - height) / 2) - 1, 0),
-    col = math.floor((total_w - width) / 2),
+    col = math.max(math.floor((total_w - width) / 2), 0),
     style = 'minimal',
     border = 'rounded',
   }
@@ -21,7 +21,7 @@ end
 function M.open(opts)
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, opts.lines or {})
-  vim.bo[buf].modifiable = true
+  vim.bo[buf].modifiable = opts.modifiable == true
   if opts.filetype then
     vim.bo[buf].filetype = opts.filetype
   end
@@ -68,9 +68,12 @@ function M.open(opts)
   vim.keymap.set('n', 'g?', function()
     vim.notify(table.concat({
       'q / Esc  关闭',
-      'j / k    滚动',
+      'j / k    滚动一行',
+      '<C-d> / <C-u>  翻页',
     }, '\n'))
   end, map_opts)
+  vim.keymap.set('n', 'j', 'gj', map_opts)
+  vim.keymap.set('n', 'k', 'gk', map_opts)
 
   return { win = win, buf = buf, set = set, close = close }
 end

@@ -38,11 +38,25 @@ local function build_rows(actions, account)
   header('操作')
   if not account.logged_in then
     action('⚿  登录                     登录 Pintia', actions.login)
+  else
+    action('✓  每日签到                 领取拼题A每日奖励', actions.checkin)
   end
   action('◈  题集                     浏览题集与题目', actions.problem_sets)
+  action('⌕  搜索题目                 跨公开/本人题集搜索', actions.search)
+  if account.logged_in then
+    action('▤  我的题集                 浏览已加入的题集', actions.my_problem_sets)
+  end
   action('▷  本地测试                 样例跑在本地编译器上', actions.test)
+  action('■  停止本地测试             取消当前编译/运行', actions.cancel_test)
+  action('⌁  远程自测                 自定义输入云端判题', actions.remote_test)
+  action('☆  收藏当前题', actions.favorite)
+  action('★  收藏夹                   已收藏题目', actions.favorites)
+  action('▣  本地工作区               离线浏览已拉取题目', actions.workspaces)
+  action('▧  工作区文件               打开本地题目文件', actions.files)
+  action('＋  新建本地样例             编辑输入/期望输出', actions.new_sample)
   action('⇧  提交                     当前文件提交并跟踪判题', actions.submit)
   action('◷  盯判题                   监视最近一次提交', actions.watch)
+  action('▤  提交记录                 查看和重新监视旧提交', actions.submissions)
   action('⚙  设置                     工作区目录 / 列表界面 / 超时等', actions.settings)
   action('ℹ  状态                     账号 / 工作区一览', actions.status)
   action('✓  环境自检                 curl / 编译器 / 会话', actions.health)
@@ -90,8 +104,8 @@ function M.open(actions)
     selected = 1,
   }
 
-  local height = math.min(#state.rows + 2, vim.o.lines - 4)
-  local width = math.min(WIDTH, vim.o.columns - 4)
+  local height = math.max(1, math.min(#state.rows + 2, vim.o.lines - 4))
+  local width = math.max(1, math.min(WIDTH, vim.o.columns - 4))
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, {
@@ -99,7 +113,7 @@ function M.open(actions)
     width = width,
     height = height,
     row = math.max(math.floor((vim.o.lines - height) / 2) - 1, 0),
-    col = math.floor((vim.o.columns - width) / 2),
+    col = math.max(math.floor((vim.o.columns - width) / 2), 0),
     style = 'minimal',
     border = 'rounded',
     title = ' pintia ',
@@ -163,6 +177,24 @@ function M.open(actions)
     end
   end
 
+  local function resize()
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local next_height = math.max(1, math.min(#state.rows + 2, vim.o.lines - 4))
+    if next_height == height then
+      return
+    end
+    height = next_height
+    pcall(vim.api.nvim_win_set_config, win, {
+      relative = 'editor',
+      width = width,
+      height = height,
+      row = math.max(math.floor((vim.o.lines - height) / 2) - 1, 0),
+      col = math.max(math.floor((vim.o.columns - width) / 2), 0),
+    })
+  end
+
   local function run(row)
     if row == nil or row.action == nil then
       return
@@ -211,19 +243,36 @@ function M.open(actions)
 
   render()
 
-  -- account state arrives after the window is up
-  api.current_user(function(err, user)
+  if not api.load_session() then
+    return
+  end
+
+  local function update_account(err, user)
     account.logged_in = (err == nil and user ~= nil)
     account.name = account.logged_in and (user.nickname or user.email or tostring(user.id)) or '未登录（回车「登录」）'
-    if err ~= nil and api.load_session() then
-      require('pintia').try_auto_relogin()
-    end
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
     state.rows = build_rows(actions, account)
     state.selected = math.min(state.selected, math.max(#selectable_indices(), 1))
+    resize()
     render()
+  end
+
+  -- account state arrives after the window is up
+  api.current_user(function(err, user)
+    if err and api.load_session() then
+      update_account(err, nil)
+      local started = require('pintia').try_auto_relogin(function(ok)
+        if ok then
+          api.current_user(update_account)
+        end
+      end)
+      if started then
+        return
+      end
+    end
+    update_account(err, user)
   end)
 end
 

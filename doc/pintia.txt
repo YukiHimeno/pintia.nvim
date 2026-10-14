@@ -32,14 +32,27 @@ buffer，本地编译器跑样例，提交代码到拼题A云端判题、判题�
 
 :Pintia                 浮动操作面板（推荐入口）          *:Pintia*
 :PintiaSetup            交互式设置（工作区目录 / 列表界面等） *:PintiaSetup*
-:PintiaLogin            登录（粘贴 PTASession cookie）       *:PintiaLogin*
+:PintiaLogin            登录（微信 / 账号密码 / PTASession） *:PintiaLogin*
 :PintiaLogout           退出登录                              *:PintiaLogout*
 :PintiaStatus           账号 / 工作区 / 样例状态              *:PintiaStatus*
-:PintiaProblemSets      题集选择器                            *:PintiaProblemSets*
-:PintiaProblems psID [name]  指定题集的题目列表               *:PintiaProblems*
+:PintiaProblemSets      公共/我的有效题集选择器               *:PintiaProblemSets*
+:PintiaMyProblemSets    当前账号已加入的有效/全部题集         *:PintiaMyProblemSets*
+:PintiaSearch           搜索已同步的公开/我的题集题目           *:PintiaSearch*
+:PintiaRefreshSearch    刷新跨题集搜索索引                    *:PintiaRefreshSearch*
+:PintiaCheckin          领取每日签到奖励                      *:PintiaCheckin*
+:PintiaFavorite         收藏/取消收藏当前工作区题目            *:PintiaFavorite*
+:PintiaFavorites        打开收藏题目（<C-d> 移除）             *:PintiaFavorites*
+:PintiaWorkspaces       浏览本地已拉取的全部题目                *:PintiaWorkspaces*
+:PintiaFiles             浏览当前工作区的本地文件                *:PintiaFiles*
+:PintiaNewSample        创建一组本地输入/期望输出              *:PintiaNewSample*
+:PintiaSubmissions      浏览本地提交记录                      *:PintiaSubmissions*
+:PintiaProblems psID [name]  指定题集的题目列表（<C-s> 收藏） *:PintiaProblems*
+:PintiaPull [psID] [pID]  浏览题集/题目或直接拉取工作区      *:PintiaPull*
 :PintiaSubmit [文件]    提交当前文件                          *:PintiaSubmit*
 :PintiaTest        本地编译器跑样例（函数题嵌裁判程序） *:PintiaTest*
-:PintiaWatch [sid]      监视判题结果                          *:PintiaWatch*
+:PintiaCancelTest  停止正在运行的本地测试                  *:PintiaCancelTest*
+:PintiaRemoteTest       多行输入并在拼题A评测机测试             *:PintiaRemoteTest*
+:PintiaWatch [sid] [custom]  监视判题结果（自测 ID 加 custom） *:PintiaWatch*
 :PintiaHealth           环境自检（curl / 编译器 / 会话）      *:PintiaHealth*
 :PintiaPreview          题面预览（markdown + LaTeX）         *:PintiaPreview*
 
@@ -63,11 +76,26 @@ render-markdown.nvim（buffer 内）或 markdown-preview.nvim / peek.nvim
 在工作区内任意位置打开文件，:PintiaSubmit / :PintiaTest / :PintiaWatch 都会
 自动找到 meta.json 对应的题目。
 
+大型题集按需分页加载：题目列表打开后按 <C-f> / <C-b> 前后翻页；
+题目详情只在选择时请求，不必等整个题集全部下载。题目列表按 <C-s> 可直接
+收藏/取消收藏当前题，<C-o> 只看题面。
+
 ==============================================================================
 说明                                                       *pintia-notes*
 
 - 需要 Neovim 0.10+ 与 curl。
-- 登录方式为粘贴 PTASession cookie（网页登录后从浏览器开发者工具获取）。
+- 登录支持微信扫码、账号密码/验证码和粘贴 PTASession cookie。
+- 登录密码仅在当前 Neovim 进程内存中用于自动重登；旧版会话文件中的明文密码会在读取时清除。
 - :PintiaTest 在本地编译并跑 workspace 的 samples/，函数题会自动嵌入裁判测试程序。
+- SQL 文件可以远程提交；本地 SQL 样例运行暂未支持。
+- 多文件题会拉取题面及平台初始文件供编辑；标准输入/输出的 C、C++、Java 多源码题可本地测试。
+- 依赖平台专用工具或文件读写判题的多文件题会提示本地 runner 暂不支持；多文件题远程提交暂未支持。
+- 重复拉取不会覆盖已有样例或多文件题初始文件。
+- :PintiaRemoteTest 使用云端判题器运行临时自定义输入，不会作为正式提交。
+- 判题响应提供时，WA/RE 等结果会显示服务端错误提示和用例反馈；平台隐藏的输出不会展示。
+- :PintiaNewSample 创建的样例会写入当前题目的 samples/，可立即通过 :PintiaTest 运行。
+- 收藏和最近提交记录按账号隔离，保存在本地数据目录，不会上传。
+- 最近题目和收藏会先搜索已拉取的本地工作区；本地副本可离线直接打开。
+- 判题轮询遇到临时网络错误或服务端 5xx 会退避重试。
 
  vim:tw=78:ts=8:noet:ft=help:norl:

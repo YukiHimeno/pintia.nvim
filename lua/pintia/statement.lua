@@ -33,14 +33,33 @@ local function absolutize(src)
   if src:sub(1, 5) == 'data:' then
     return nil
   end
+  if src:sub(1, 2) == '//' then
+    return 'https:' .. src
+  end
   if src:match('^https?://') then
     return src
+  end
+  if src:sub(1, 2) == '~/' then
+    return 'https://images.ptausercontent.com/' .. src:sub(3)
   end
   if src:sub(1, 1) == '/' then
     return 'https://pintia.cn' .. src
   end
   return 'https://pintia.cn/' .. src
 end
+
+local function safe_link_target(target)
+  target = decode_entities(target or '')
+  if target:find('[%z\1-\31]') then
+    return nil
+  end
+  local scheme = target:match('^%s*([%a][%w+%.%-]*):')
+  if scheme and not ({ http = true, https = true, mailto = true })[scheme:lower()] then
+    return nil
+  end
+  return target
+end
+
 
 --- KaTeX inline markup → $latex$ using the embedded TeX annotation.
 local function katex_to_tex(html)
@@ -63,7 +82,18 @@ function M.html_to_markdown(html)
   end
 
   local text = html
+  local code_blocks = {}
+  local code_token_prefix = '__PINTIA_CODE_BLOCK_' .. tostring(vim.uv.hrtime()):gsub('%D', '') .. '_'
+  local function protect_code(block)
+    code_blocks[#code_blocks + 1] = block
+    return code_token_prefix .. #code_blocks .. '__'
+  end
+
   text = text:gsub('\r\n', '\n'):gsub('\r', '\n')
+  text = text:gsub('```[^\n]*\n.-```', function(block)
+    return protect_code(decode_entities(block))
+  end)
+  text = text:gsub('`[^`\n]*`', protect_code)
   text = text:gsub('<script.->.-</script>', '')
   text = text:gsub('<style.->.-</style>', '')
   text = text:gsub('<xml.->.-</xml>', '')
@@ -72,12 +102,15 @@ function M.html_to_markdown(html)
 
   -- code blocks first so their content is not touched by inline rules
   text = text:gsub('<pre[^>]*>(.-)</pre>', function(code)
-    code = decode_entities(code):gsub('<br%s*/?>', '\n'):gsub('^%s*\n', ''):gsub('\n%s*$', '')
+    code = code:gsub('<br%s*/?>', '\n'):gsub('<[^>]->', '')
+    code = decode_entities(code):gsub('^%s*\n', ''):gsub('\n%s*$', '')
     return '\n```\n' .. code .. '\n```\n'
   end)
+  text = text:gsub('```[^\n]*\n.-```', protect_code)
   text = text:gsub('<code[^>]*>(.-)</code>', function(code)
     return '`' .. decode_entities(code) .. '`'
   end)
+  text = text:gsub('`[^`\n]*`', protect_code)
 
   text = text:gsub('<img[^>]-src="([^"]-)"[^>]->', function(src)
     local abs = absolutize(decode_entities(src))
@@ -87,9 +120,15 @@ function M.html_to_markdown(html)
     local abs = absolutize(decode_entities(src))
     return abs and ('![](' .. abs .. ')') or ''
   end)
+  text = text:gsub('!%[([^%]]*)%]%(([^%)]+)%)', function(alt, src)
+    src = src:match('^(%S+)') or src
+    local abs = absolutize(decode_entities(src))
+    return abs and ('![' .. alt .. '](' .. abs .. ')') or ''
+  end)
 
   text = text:gsub('<a[^>]-href="([^"]-)"[^>]*>(.-)</a>', function(href, label)
-    return '[' .. decode_entities(label) .. '](' .. decode_entities(href) .. ')'
+    local target = safe_link_target(href)
+    return target and ('[' .. decode_entities(label) .. '](' .. target .. ')') or decode_entities(label)
   end)
 
   text = text:gsub('<strong[^>]*>(.-)</strong>', '**%1**')
@@ -122,10 +161,21 @@ function M.html_to_markdown(html)
 
   text = text:gsub('<[^>]->', '')
   text = decode_entities(text)
+  text = text:gsub('(!?%[[^%]]*%])%(([^%)]+)%)', function(label, target)
+    local safe_target = safe_link_target(target)
+    if safe_target then
+      return label .. '(' .. safe_target .. ')'
+    end
+    return label:sub(2, -2)
+  end)
 
   text = text:gsub('[ \t]+\n', '\n')
   text = text:gsub('\n\n\n+', '\n\n')
   text = text:gsub('^\n+', '')
+  for i, block in ipairs(code_blocks) do
+    local token = code_token_prefix .. i .. '__'
+    text = text:gsub(token, function() return block end)
+  end
   return vim.trim(text)
 end
 
@@ -136,7 +186,7 @@ end
 
 local function example_tests(problem)
   local cfg = problem.problemConfig or {}
-  local prog = cfg.programmingProblemConfig or cfg.codeCompletionProblemConfig or {}
+  local prog = cfg.programmingProblemConfig or cfg.codeCompletionProblemConfig or cfg.multipleFileProblemConfig or {}
   return prog.exampleTestDatas or {}
 end
 
@@ -148,11 +198,19 @@ function M.render(problem, opts)
 
   lines[#lines + 1] = '# ' .. id_label .. vim.trim(problem.title or '')
   local cfg = problem.problemConfig or {}
-  local prog = cfg.programmingProblemConfig or cfg.codeCompletionProblemConfig or {}
+  local prog = cfg.programmingProblemConfig or cfg.codeCompletionProblemConfig or cfg.multipleFileProblemConfig or {}
   local meta = string.format('> 题集 %s · 分值 %s · %s',
     opts.psName or problem.problemSetId or '', tostring(problem.score or '?'), problem.type or 'PROGRAMMING')
-  if prog.timeLimit then
-    meta = meta .. string.format(' · 时间 %ss · 内存 %sKB', tostring(prog.timeLimit), tostring(prog.memoryLimit or '?'))
+  local limits = {}
+  local time_limit = tonumber(prog.timeLimit)
+  if time_limit and time_limit > 0 then
+    limits[#limits + 1] = string.format('时限 %gs', time_limit / 1000)
+  end
+  if prog.memoryLimit then
+    limits[#limits + 1] = string.format('内存 %sKB', tostring(prog.memoryLimit))
+  end
+  if #limits > 0 then
+    meta = meta .. ' · ' .. table.concat(limits, ' · ')
   end
   lines[#lines + 1] = meta
   if opts.url then

@@ -13,7 +13,7 @@ local FIELDS = {
   { key = 'session_file', label = '会话文件(session.json)', hint = '登录 cookie jar 路径' },
   { key = 'picker', label = '列表界面', kind = 'enum', values = { 'auto', 'builtin', 'ui' } },
   { key = 'command_prefix', label = '命令前缀', kind = 'enum', values = { 'Pintia', 'PTA' }, hint = ':Pintia… 或 :PTA…，改后立即生效（旧前缀命令注销）' },
-  { key = 'default_language', label = '默认语言', hint = '扩展名判断不出时使用' },
+  { key = 'default_language', label = '默认语言', hint = '同类语言优先该编译器；扩展名未知时用作默认值' },
   { key = 'poll_interval', label = '轮询间隔(ms)', kind = 'number' },
   { key = 'judge_timeout', label = '判题超时(秒)', kind = 'number' },
 }
@@ -43,8 +43,8 @@ function M.open()
 
   state.rows = rows()
 
-  local height = math.min(#state.rows + 5, vim.o.lines - 4)
-  local width = math.min(WIDTH, vim.o.columns - 4)
+  local height = math.max(1, math.min(#state.rows + 5, vim.o.lines - 4))
+  local width = math.max(1, math.min(WIDTH, vim.o.columns - 4))
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].modifiable = true
   local win = vim.api.nvim_open_win(buf, true, {
@@ -52,7 +52,7 @@ function M.open()
     width = width,
     height = height,
     row = math.max(math.floor((vim.o.lines - height) / 2) - 1, 0),
-    col = math.floor((vim.o.columns - width) / 2),
+    col = math.max(math.floor((vim.o.columns - width) / 2), 0),
     style = 'minimal',
     border = 'rounded',
     title = ' pintia 设置 ',
@@ -72,8 +72,10 @@ function M.open()
     lines[#lines + 1] = '  配置文件 ' .. config.config_path()
     lines[#lines + 1] = '  j/k 选择 · CR 修改 · 空输入=恢复默认 · q 关闭'
 
+    vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modified = false
+    vim.bo[buf].modifiable = false
 
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
     for i = #state.rows + 1, #lines do
@@ -142,11 +144,11 @@ function M.open()
       end
       if field.kind == 'number' then
         local number = tonumber(input)
-        if number == nil or number <= 0 then
+        if number == nil or number < 1 or number % 1 ~= 0 then
           vim.notify('pintia: 需要一个正整数', vim.log.levels.WARN)
           return
         end
-        apply(field, math.floor(number))
+        apply(field, number)
         return
       end
       apply(field, vim.fn.expand(input))

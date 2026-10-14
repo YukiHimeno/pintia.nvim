@@ -4,8 +4,14 @@
 --- JSON file — the same `PTASession` cookie the web frontend uses. Every
 --- request carries the cookie so the session survives restarts.
 local config = require('pintia.config')
+local storage = require('pintia.storage')
 
 local M = {}
+
+local function valid_session_cookie(cookie)
+  return type(cookie) == 'string' and cookie:match('^PTASession=') ~= nil
+    and cookie:find('[%z\1-\31\127]') == nil
+end
 
 M.base_url = 'https://pintia.cn'
 M.passport_url = 'https://passport.pintia.cn'
@@ -35,7 +41,7 @@ local VERDICTS = {
 }
 
 function M.verdict_name(status)
-  if status == nil or status == '' then
+  if type(status) ~= 'string' or status == '' then
     return '未知'
   end
   local v = VERDICTS[status]
@@ -43,7 +49,7 @@ function M.verdict_name(status)
 end
 
 function M.verdict_short(status)
-  if status == nil or status == '' then
+  if type(status) ~= 'string' or status == '' then
     return '?'
   end
   local v = VERDICTS[status]
@@ -53,14 +59,16 @@ end
 --- A submission is done when the queue drained (queued == -1) and the judge
 --- left WAITING/JUDGING — mirrors the VS Code extension's polling condition.
 function M.is_pending(result)
-  if result == nil then
+  if type(result) ~= 'table' then
     return true
   end
-  if result.queued and result.queued >= 0 then
+  local queued = tonumber(result.queued)
+  if queued and queued >= 0 then
     return true
   end
-  local status = result.submission and result.submission.status
-  return status == nil or PENDING_STATUSES[status] == true
+  local submission = type(result.submission) == 'table' and result.submission or nil
+  local status = submission and submission.status
+  return type(status) ~= 'string' or PENDING_STATUSES[status] == true
 end
 
 -- ---------------------------------------------------------------------------
@@ -78,26 +86,55 @@ function M.load_session()
     fd:close()
     return vim.json.decode(content)
   end)
-  if not ok or type(data) ~= 'table' or not data.cookie then
+  if not ok or type(data) ~= 'table' then
+    return nil
+  end
+  -- Older versions persisted password-login credentials in plaintext. Keep
+  -- only the session cookie on disk; password relogin is process-local.
+  local has_legacy_credentials = data.password ~= nil or data.account ~= nil
+  local needs_private_mode = vim.fn.has('win32') ~= 1 and vim.fn.getfperm(path) ~= 'rw-------'
+  if has_legacy_credentials or needs_private_mode then
+    data.password = nil
+    data.account = nil
+    if data.cookie ~= nil and not valid_session_cookie(data.cookie) then
+      data.cookie = nil
+    end
+    local saved = storage.write_private_json(path, data)
+    if not saved then
+      vim.notify('pintia: 无法安全更新会话文件，请检查文件权限', vim.log.levels.ERROR)
+      return nil
+    end
+  end
+  if not valid_session_cookie(data.cookie) then
     return nil
   end
   return data
 end
 
 function M.save_session(session)
-  local path = config.get().session_file
-  vim.fn.mkdir(vim.fn.fnamemodify(path, ':h'), 'p')
-  local fd = io.open(path, 'w')
-  if not fd then
-    return false
+  if type(session) ~= 'table' or not valid_session_cookie(session.cookie) then
+    return false, 'invalid session data'
   end
-  fd:write(vim.json.encode(session))
-  fd:close()
-  return true
+  -- A PTASession cookie authenticates as the user; preserve the previous file
+  -- if writing the replacement fails or the process exits mid-write.
+  return storage.write_private_json(config.get().session_file, session)
 end
 
 function M.clear_session()
   vim.fn.delete(config.get().session_file)
+end
+
+--- Stable local namespace for per-account data. Old or cookie-only sessions
+--- may not have a user ID; hash the cookie instead of sharing a global bucket.
+function M.account_key(session)
+  session = session or M.load_session()
+  if type(session) == 'table' and session.id ~= nil and tostring(session.id) ~= '' then
+    return tostring(session.id)
+  end
+  if type(session) == 'table' and valid_session_cookie(session.cookie) then
+    return 'session:' .. vim.fn.sha256(session.cookie)
+  end
+  return 'local'
 end
 
 -- ---------------------------------------------------------------------------
@@ -108,12 +145,46 @@ local function curl_base()
   return { 'curl', '-sS', '--max-time', '60', '-H', 'Accept: application/json;charset=UTF-8', '-H', 'Content-Type: application/json;charset=UTF-8', '-H', 'Accept-Language: zh-CN' }
 end
 
-local function with_cookie(argv)
+local function with_cookie(argv, opts)
   local session = M.load_session()
   if session and session.cookie then
-    vim.list_extend(argv, { '-H', 'Cookie: ' .. session.cookie })
+    local cookie = session.cookie:gsub('\\', '\\\\'):gsub('"', '\\"')
+    if cookie:find('[\r\n]') then
+      return nil, 'invalid newline in session cookie'
+    end
+    local path = vim.fn.tempname() .. '.curl'
+    local fd, err = vim.uv.fs_open(path, 'wx', 384)
+    if not fd then
+      return nil, 'cannot create protected curl config: ' .. tostring(err)
+    end
+    local config_line = 'header = "Cookie: ' .. cookie .. '"\n'
+    local written, write_err = vim.uv.fs_write(fd, config_line, 0)
+    vim.uv.fs_close(fd)
+    if write_err or written ~= #config_line then
+      os.remove(path)
+      return nil, 'cannot write protected curl config: ' .. tostring(write_err or 'short write')
+    end
+    opts.cookie_config_file = path
+    vim.list_extend(argv, { '--config', path })
   end
   return argv
+end
+
+local function cleanup_request(opts)
+  opts.headers_file = nil
+  if opts.cookie_config_file then
+    os.remove(opts.cookie_config_file)
+    opts.cookie_config_file = nil
+  end
+end
+
+local function create_private_file(path)
+  local fd, err = vim.uv.fs_open(path, 'wx', 384)
+  if not fd then
+    return false, err
+  end
+  vim.uv.fs_close(fd)
+  return true
 end
 
 --- JSON null decodes to vim.NIL, which is truthy in Lua and breaks string
@@ -124,6 +195,16 @@ local function clean_nil(value)
     return nil
   end
   if type(value) == 'table' then
+    if vim.islist(value) then
+      local compact = {}
+      for _, item in ipairs(value) do
+        local cleaned = clean_nil(item)
+        if cleaned ~= nil then
+          compact[#compact + 1] = cleaned
+        end
+      end
+      return compact
+    end
     for key, item in pairs(value) do
       value[key] = clean_nil(item)
     end
@@ -151,13 +232,19 @@ local function unwrap(body, status)
     end
     return nil, { code = -1, error = 'Api.InvalidResponse', message = 'unexpected (non-JSON) response' }
   end
+  data = clean_nil(data)
   if status and status >= 400 then
-    local msg = data.message or (type(data.error) == 'table' and data.error.message) or ('HTTP ' .. status)
+    local body_error = type(data.error) == 'table' and data.error.message or (type(data.error) == 'string' and data.error)
+    local msg = data.message or body_error or ('HTTP ' .. status)
     local code = type(data.error) == 'table' and (data.error.code or data.error.message) or nil
     return nil, { code = status, error = code or ('Http.' .. tostring(status)), message = msg }
   end
-  if data.error and type(data.error) == 'table' and data.error.code then
-    return nil, { code = data.error.code, error = data.error.code, message = data.error.message or 'request failed' }
+  if type(data.error) == 'table' and (data.error.code or data.error.message) then
+    local code = data.error.code or 'Api.Error'
+    return nil, { code = code, error = code, message = data.error.message or 'request failed' }
+  end
+  if type(data.error) == 'string' and data.error ~= '' then
+    return nil, { code = 'Api.Error', error = 'Api.Error', message = data.error }
   end
   return clean_nil(data), nil
 end
@@ -188,8 +275,9 @@ local function build_argv(opts)
     args[#args + 1] = 'DELETE'
   end
   if opts.body then
-    args[#args + 1] = '--data-raw'
-    args[#args + 1] = vim.json.encode(opts.body)
+    -- Keep login passwords and submitted source out of curl's process argv.
+    args[#args + 1] = '--data-binary'
+    args[#args + 1] = '@-'
   end
   if opts.headers_file then
     args[#args + 1] = '-D'
@@ -201,7 +289,14 @@ local function build_argv(opts)
   if opts.no_cookie then
     return argv
   end
-  return with_cookie(argv)
+  return with_cookie(argv, opts)
+end
+
+local function system_options(opts)
+  return {
+    text = true,
+    stdin = opts.body and vim.json.encode(opts.body) or nil,
+  }
 end
 
 --- Async request capturing response headers; cb(err, data, headers_text).
@@ -211,8 +306,20 @@ function M.request_with_headers(opts, cb)
   local dir = os.getenv('TMPDIR') or os.getenv('TEMP') or os.getenv('TMP') or '/tmp'
   dir = dir:gsub('[\\/]+$', '')
   local tmp = string.format('%s/pintia-headers-%d', dir, vim.uv.hrtime())
+  local created, create_err = create_private_file(tmp)
+  if not created then
+    cb({ error = 'Http.HeaderFile', message = 'cannot create protected header file: ' .. tostring(create_err) }, nil)
+    return
+  end
   opts.headers_file = tmp
-  vim.system(build_argv(opts), { text = true }, function(result)
+  local argv, build_err = build_argv(opts)
+  if not argv then
+    os.remove(tmp)
+    cleanup_request(opts)
+    cb({ error = 'Http.CurlConfig', message = build_err }, nil)
+    return
+  end
+  local ok, spawn_err = pcall(vim.system, argv, system_options(opts), function(result)
     vim.schedule(function()
       local headers = {}
       local fd = io.open(tmp, 'r')
@@ -221,6 +328,7 @@ function M.request_with_headers(opts, cb)
         fd:close()
       end
       os.remove(tmp)
+      cleanup_request(opts)
       if result.code ~= 0 then
         cb({ code = result.code, error = 'Http.Curl', message = (result.stderr or ''):gsub('%s+$', '') }, nil)
         return
@@ -230,6 +338,11 @@ function M.request_with_headers(opts, cb)
       cb(err, data, headers)
     end)
   end)
+  if not ok then
+    os.remove(tmp)
+    cleanup_request(opts)
+    cb({ error = 'Http.Curl', message = tostring(spawn_err) }, nil)
+  end
 end
 
 --- Find the PTASession cookie in a raw Set-Cookie header dump.
@@ -253,8 +366,14 @@ end
 
 --- Async request. cb(err, data). opts: { method, path, query, body }
 function M.request(opts, cb)
-  vim.system(build_argv(opts), { text = true }, function(result)
+  local argv, build_err = build_argv(opts)
+  if not argv then
+    cb({ error = 'Http.CurlConfig', message = build_err }, nil)
+    return
+  end
+  local ok, spawn_err = pcall(vim.system, argv, system_options(opts), function(result)
     vim.schedule(function()
+      cleanup_request(opts)
       if result.code ~= 0 then
         cb({ code = result.code, error = 'Http.Curl', message = (result.stderr or ''):gsub('%s+$', '') }, nil)
         return
@@ -264,11 +383,29 @@ function M.request(opts, cb)
       cb(err, data)
     end)
   end)
+  if not ok then
+    cleanup_request(opts)
+    cb({ error = 'Http.Curl', message = tostring(spawn_err) }, nil)
+  end
 end
 
 --- Synchronous request (blocking); returns (data, err).
 function M.request_sync(opts)
-  local result = vim.system(build_argv(opts), { text = true }):wait()
+  local argv, build_err = build_argv(opts)
+  if not argv then
+    return nil, { error = 'Http.CurlConfig', message = build_err }
+  end
+  local ok, process = pcall(vim.system, argv, system_options(opts))
+  if not ok then
+    cleanup_request(opts)
+    return nil, { error = 'Http.Curl', message = tostring(process) }
+  end
+  local wait_ok, result = pcall(function() return process:wait() end)
+  if not wait_ok then
+    cleanup_request(opts)
+    return nil, { error = 'Http.Curl', message = tostring(result) }
+  end
+  cleanup_request(opts)
   if result.code ~= 0 then
     return nil, { code = result.code, error = 'Http.Curl', message = (result.stderr or ''):gsub('%s+$', '') }
   end
@@ -351,10 +488,12 @@ window.addEventListener('load', function() {
 end
 
 local function url_decode(s)
-  return (s:gsub('+', ' '):gsub('%%(%x%x)', function(hex)
+  return (s:gsub('%+', ' '):gsub('%%(%x%x)', function(hex)
     return string.char(tonumber(hex, 16))
   end))
 end
+
+M._url_decode = url_decode
 
 --- Open a browser window with just the captcha challenge and wait for the
 --- user to solve it. cb(err, ticket, randStr).
@@ -494,13 +633,24 @@ function M.current_user(cb)
   end)
 end
 
+--- User actions and daily check-in.
+function M.checkin(cb)
+  M.request({ method = 'POST', path = '/api/users/checkin' }, cb)
+end
+
+function M.checkin_status(cb)
+  M.request({ path = '/api/users/rewards/DAILY_CHECK_IN' }, cb)
+end
+
 function M.sign_out(cb)
   M.request({ method = 'DELETE', path = '/api/u/info' }, function(err, data)
-    M.clear_session()
     if cb then
       cb(err, data)
     end
   end)
+  -- The request argv has already captured its cookie. Clear local auth now so
+  -- an offline server cannot leave the editor appearing signed in.
+  M.clear_session()
 end
 
 --- All always-available problem sets (public catalogue).
@@ -522,9 +672,11 @@ function M.problem_sets(cb)
   end)
 end
 
---- Problem sets the logged-in user joined/created.
-function M.my_problem_sets(cb)
-  local filter = vim.json.encode({ endAtAfter = os.date('!%Y-%m-%dT%H:%M:%SZ') })
+--- Problem sets the logged-in user joined/created. `include_ended` also
+--- returns historical sets, which the public catalogue does not include.
+function M.my_problem_sets(cb, include_ended)
+  -- Empty Lua tables encode as [] in Neovim; the API requires an object {}.
+  local filter = include_ended and '{}' or vim.json.encode({ endAtAfter = os.date('!%Y-%m-%dT%H:%M:%SZ') })
   M.request({ path = '/api/problem-sets', query = { filter = filter } }, function(err, data)
     if err then
       cb(err)
@@ -557,6 +709,33 @@ function M.problem_list(psID, page, limit, cb, problem_type)
     end
     cb(nil, (data and data.problemSetProblems) or {})
   end)
+end
+
+--- Fetch every page of a problem type. The site caps each response, so a
+--- single large problem set must not silently hide everything after page 0.
+function M.all_problems(psID, problem_type, cb, limit)
+  limit = limit or 200
+  local all, page = {}, 0
+  local function fetch()
+    if page >= 1000 then
+      cb({ error = 'Api.TooManyPages', message = '题集题目页数超过安全上限' }, all)
+      return
+    end
+    M.problem_list(psID, page, limit, function(err, rows)
+      if err then
+        cb(err, all)
+        return
+      end
+      vim.list_extend(all, rows or {})
+      if #(rows or {}) < limit then
+        cb(nil, all)
+        return
+      end
+      page = page + 1
+      fetch()
+    end, problem_type)
+  end
+  fetch()
 end
 
 function M.problem(psID, pID, cb)
@@ -668,7 +847,7 @@ M.LANGUAGE_COMPILER = {
   ['Go (go)'] = 'GO',
   ['Haskell (ghc)'] = 'GHC',
   ['Lua (lua)'] = 'LUA',
-  ['C# (dotnet)'] = 'MCS',
+  ['C# (mcs/mono)'] = 'MCS',
   ['JavaScript (node)'] = 'NODE',
   ['OCaml (ocamlc)'] = 'OCAMLC',
   ['PHP (php)'] = 'PHP',
@@ -678,13 +857,21 @@ M.LANGUAGE_COMPILER = {
   ['SQL (SQL)'] = 'SQL',
 }
 
+local COMPILER_LANGUAGE = {}
+for language, compiler in pairs(M.LANGUAGE_COMPILER) do
+  COMPILER_LANGUAGE[compiler] = language
+end
+-- Keep old saved settings valid while showing the actual local toolchain.
+COMPILER_LANGUAGE.MCS = 'C# (mcs/mono)'
+
 local EXT_LANGUAGE = {
-  c = 'C (gcc)', cpp = 'C++ (g++)', cc = 'C++ (g++)', cxx = 'C++ (g++)',
-  java = 'Java (javac)', py = 'Python (python3)', rb = 'Ruby (ruby)',
+  c = 'C (gcc)', cpp = 'C++ (g++)', cc = 'C++ (g++)', cxx = 'C++ (g++)', ['c++'] = 'C++ (g++)',
+  java = 'Java (javac)', py = 'Python (python3)', pyw = 'Python (python3)', rb = 'Ruby (ruby)',
   sh = 'Bash (bash)', go = 'Go (go)', lua = 'Lua (lua)', php = 'PHP (php)',
   pl = 'Perl (perl)', kt = 'Kotlin (kotlinc)', rs = 'Rust (rustc)',
-  js = 'JavaScript (node)', sql = 'SQL (SQL)', hs = 'Haskell (ghc)',
-  cs = 'C# (dotnet)', ml = 'OCaml (ocamlc)', pas = 'Pascal (fpc)',
+  js = 'JavaScript (node)', mjs = 'JavaScript (node)', cjs = 'JavaScript (node)', sql = 'SQL (SQL)', hs = 'Haskell (ghc)',
+  cs = 'C# (mcs/mono)', ml = 'OCaml (ocamlc)', pas = 'Pascal (fpc)',
+  lisp = 'CommonLisp (sbcl)', cl = 'CommonLisp (sbcl)',
 }
 
 local FT_LANGUAGE = {
@@ -692,6 +879,8 @@ local FT_LANGUAGE = {
   ruby = 'Ruby (ruby)', sh = 'Bash (bash)', go = 'Go (go)', lua = 'Lua (lua)',
   php = 'PHP (php)', perl = 'Perl (perl)', kotlin = 'Kotlin (kotlinc)',
   rust = 'Rust (rustc)', javascript = 'JavaScript (node)', sql = 'SQL (SQL)',
+  lisp = 'CommonLisp (sbcl)', pascal = 'Pascal (fpc)', haskell = 'Haskell (ghc)',
+  cs = 'C# (mcs/mono)', ocaml = 'OCaml (ocamlc)',
 }
 
 --- Best-effort "language label" for a source file: extension first, then ft.
@@ -707,7 +896,27 @@ function M.language_of(path, filetype)
 end
 
 function M.compiler_of(language_label)
+  if language_label == 'C# (dotnet)' then
+    return 'MCS'
+  end
   return M.LANGUAGE_COMPILER[language_label]
+end
+
+--- Prefer the user-selected compiler within the detected language family,
+--- then the problem compiler, then the extension or user fallback.
+function M.language_for(path, filetype, problem_compiler, fallback)
+  local inferred = M.language_of(path, filetype)
+  local preferred = COMPILER_LANGUAGE[problem_compiler]
+  local function family(language)
+    return language and vim.trim(language:match('^([^%(]+)') or language) or nil
+  end
+  if inferred and fallback and family(inferred) == family(fallback) then
+    return fallback
+  end
+  if inferred and preferred and family(inferred) == family(preferred) then
+    return preferred
+  end
+  return inferred or preferred or fallback
 end
 
 -- ---------------------------------------------------------------------------
@@ -717,25 +926,28 @@ end
 --- Extract the programming judge content (compilation + per-case results).
 function M.judge_content(result)
   local submission = result and result.submission
-  if not submission or not submission.judgeResponseContents then
+  local contents = type(submission) == 'table' and submission.judgeResponseContents or nil
+  if type(contents) ~= 'table' then
     return nil
   end
-  for _, content in ipairs(submission.judgeResponseContents) do
-    if content.programmingJudgeResponseContent then
-      return content.programmingJudgeResponseContent
-    end
-    if content.codeCompletionJudgeResponseContent then
-      return content.codeCompletionJudgeResponseContent
+  for _, content in ipairs(contents) do
+    if type(content) == 'table' then
+      if type(content.programmingJudgeResponseContent) == 'table' then
+        return content.programmingJudgeResponseContent
+      end
+      if type(content.codeCompletionJudgeResponseContent) == 'table' then
+        return content.codeCompletionJudgeResponseContent
+      end
     end
   end
   return nil
 end
 
 function M.status_of(result)
-  if not result or not result.submission then
+  if type(result) ~= 'table' or type(result.submission) ~= 'table' then
     return nil
   end
-  return result.submission.status
+  return type(result.submission.status) == 'string' and result.submission.status or nil
 end
 
 return M
