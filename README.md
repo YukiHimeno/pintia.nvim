@@ -97,9 +97,7 @@ require('pintia').setup({
 | `:PintiaStatus` | 账号、工作区、样例、源码一览 |
 | `:PintiaProblemSets` | 题集选择器（登录后也显示我的有效题集） |
 | `:PintiaMyProblemSets` | 浏览当前账号已加入的题集，可选有效题集或全部历史题集 |
-| `:PintiaSearch` / `:PintiaRefreshSearch` | 跨已加入和公开题集搜索题目；索引按账号隔离保存，可离线过滤，`<C-s>` 收藏、`<C-r>` 刷新 |
-
-首次搜索会分批同步可访问题集的编程题、函数题和多文件题索引（公共目录实测约一分钟）；后续搜索使用本地缓存，筛选无需联网。刷新失败的题集会沿用上次缓存。索引保存在 Neovim 数据目录，并按 Pintia 账号隔离。
+| `:PintiaSearch` / `:PintiaRefreshSearch` | 跨已加入和公开题集搜索题目；索引按账号隔离保存，可离线过滤，`<C-s>` 收藏、`<C-r>` 刷新 (首次搜索会分批同步可访问题集的编程题、函数题和多文件题索引（公共目录实测约一分钟）；后续搜索使用本地缓存，筛选无需联网。刷新失败的题集会沿用上次缓存。索引保存在 Neovim 数据目录，并按 Pintia 账号隔离。)|
 | `:PintiaCheckin` | 领取每日签到奖励 |
 | `:PintiaFavorite` / `:PintiaFavorites` | 收藏当前工作区题目 / 打开收藏夹（列表中按 `<C-d>` 移除） |
 | `:PintiaWorkspaces` | 浏览并离线打开工作区目录下的全部已拉取题目 |
